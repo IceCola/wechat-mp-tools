@@ -1007,6 +1007,17 @@ def get_download_status(task_id):
     return jsonify(task)
 
 
+def _find_article_export(directory: Path) -> Path | None:
+    """按导出格式优先级选择正文，原始导出作为回退。"""
+    if not directory.is_dir():
+        return None
+    formats = (".html", ".pdf", ".md", ".txt")
+    candidates = (p for p in directory.iterdir() if p.suffix in formats and p.is_file())
+    return min(candidates, key=lambda p: (
+        p.stem.endswith("_raw"), formats.index(p.suffix), p.stem != directory.name, p.name
+    ), default=None)
+
+
 def _sync_history_from_disk(history: list) -> bool:
     """自动扫描本地下载文件夹，同步历史记录中缺失的条目，并自动清理残存的无正文空目录"""
     settings = get_settings()
@@ -1034,9 +1045,8 @@ def _sync_history_from_disk(history: list) -> bool:
                     if not art_dir.is_dir():
                         continue
 
-                    # 检查目录下是否存在 html 文件
-                    html_files = [f for f in art_dir.glob("*.html") if not f.name.endswith("_raw.html")]
-                    if not html_files:
+                    # Export selection may omit HTML entirely.
+                    if _find_article_export(art_dir) is None:
                         # 检查是否为失败下载遗留的空目录（仅有空 media 目录等），如果是则安全清理
                         try:
                             has_files = any(f.is_file() for f in art_dir.rglob("*"))
@@ -1967,7 +1977,7 @@ def serve_file(filepath=""):
     """
     Serve a file from the configured download directory or OUTPUT_DIR.
     Supports ?path=<abs_or_rel_path> or /serve-file/<path:filepath>.
-    Auto-detects .html inside directory when folder path is provided or if filename differs slightly.
+    Auto-detects the preferred article export inside the directory when folder path is provided or if filename differs slightly.
     """
     from flask import send_from_directory, Response
     from urllib.parse import unquote
@@ -2005,20 +2015,6 @@ def serve_file(filepath=""):
         except (ValueError, OSError):
             return False
 
-    def find_html_in_dir(d: Path) -> Path | None:
-        if not d.exists() or not d.is_dir():
-            return None
-        candidates = [f for f in d.glob("*.html") if not f.name.endswith("_raw.html")]
-        if candidates:
-            for c in candidates:
-                if c.stem == d.name:
-                    return c
-            return candidates[0]
-        all_html = list(d.glob("*.html"))
-        if all_html:
-            return all_html[0]
-        return None
-
     target_path = None
 
     # 1. 尝试直接作为绝对路径
@@ -2026,7 +2022,7 @@ def serve_file(filepath=""):
     if candidate_direct.is_absolute() and candidate_direct.exists():
         if is_safe_path(candidate_direct):
             if candidate_direct.is_dir():
-                target_path = find_html_in_dir(candidate_direct)
+                target_path = _find_article_export(candidate_direct)
             else:
                 target_path = candidate_direct
 
@@ -2039,12 +2035,12 @@ def serve_file(filepath=""):
                     target_path = cand
                     break
                 elif cand.is_dir():
-                    found = find_html_in_dir(cand)
+                    found = _find_article_export(cand)
                     if found:
                         target_path = found
                         break
                 elif cand.parent.is_dir():
-                    found = find_html_in_dir(cand.parent)
+                    found = _find_article_export(cand.parent)
                     if found:
                         target_path = found
                         break
@@ -2060,7 +2056,7 @@ def serve_file(filepath=""):
                     if acc_dir.is_dir() and acc_dir.name not in ("channels", "douyin_downloads", "xhs_downloads", "temp_uploads"):
                         sub_cand = acc_dir / pure_name
                         if sub_cand.is_dir() and is_safe_path(sub_cand):
-                            found = find_html_in_dir(sub_cand)
+                            found = _find_article_export(sub_cand)
                             if found:
                                 target_path = found
                                 break
@@ -2094,7 +2090,8 @@ def serve_file(filepath=""):
     if not is_safe_path(target_path) or target_path.suffix.lower() not in safe_extensions:
         return "Access denied", 403
 
-    return send_from_directory(target_path.parent, target_path.name)
+    mimetype = "text/plain" if target_path.suffix.lower() == ".md" else None
+    return send_from_directory(target_path.parent, target_path.name, mimetype=mimetype)
 
 
 
