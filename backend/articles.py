@@ -30,6 +30,7 @@ from backend.accounts import biz_to_book_id
 from backend.wechat_url import normalize_wechat_short_url, short_id_from_review_id
 from backend.runtime import desktop_available, host_path_hint, release_memory
 from backend.request_profile import sleep_backoff, sleep_throttled
+from backend.db import get_article_list_cache, save_article_list_cache
 
 articles_bp = Blueprint("articles", __name__, url_prefix="/api/articles")
 logger = logging.getLogger("backend.articles")
@@ -277,10 +278,17 @@ def _fetch_articles_page(fakeid: str, begin: int, count: int, keyword: str = "",
     s = get_weread_session()
 
     def _request_page(url: str):
-        """内部请求函数：对齐官方 SyncKeyRequestFeature 与 WRRetryHandler 错误码自愈策略"""
+        """内部请求函数：对齐官方 SyncKeyRequestFeature、WRRequestInterceptor 与 WRRetryHandler 错误码自愈策略"""
+        from backend.weread_signer import (
+            sanitize_apk_headers,
+            pace_weread_request,
+            mark_rate_limited,
+            activate_terminal_session,
+        )
+        from backend.waterwall import detect_waterwall, waterwall_hit, record_failure
         req_url = url
         # 遵循 APK SyncKeyRequestFeature: 缺少 synckey 时自动追加 (但翻页带 offset 时官方接口不追加 synckey)
-        if any(k in req_url for k in ("/mp/list", "/shelf/sync", "/subscription/books")) or ("/mp/chapters" in req_url and "offset=" not in req_url):
+        if any(k in req_url for k in ("/mp/list", "/shelf/sync")) or ("/mp/chapters" in req_url and "offset=" not in req_url):
             if "synckey=" not in req_url:
                 req_url = f"{req_url}&synckey=0" if "?" in req_url else f"{req_url}?synckey=0"
 
@@ -294,26 +302,39 @@ def _fetch_articles_page(fakeid: str, begin: int, count: int, keyword: str = "",
                 if last_resp is not None:
                     return last_resp, last_h, last_acc
                 raise RuntimeError("账号池中无可用微信读书账号，请先在『账号池』页面扫码登录") from e
+            h = sanitize_apk_headers(h)
             last_h = h
             last_acc = acc_id
             try:
+                pace_weread_request(req_url)
                 r = s.get(req_url, headers=h, timeout=10)
                 last_resp = r
 
                 # ── 优先检测腾讯防水墙 (TCaptcha) ──
-                from backend.waterwall import detect_waterwall, waterwall_hit, record_failure
                 ww_marker = detect_waterwall(r.status_code, r.text)
                 if ww_marker:
                     record_failure(req_url, r.status_code, r.headers, r.text, ww_marker)
                     waterwall_hit(req_url, r.status_code, ww_marker)
                     return r, h, acc_id
 
-                # 401 Token 过期: 自动静默续期重试
+                # 401 Token 过期: 自动单飞静默续期重试
                 if r.status_code == 401:
-                    print(f"[_fetch_articles_page] 微信读书 401 Token 过期，触发自动静默续期 (第 {att+1} 次)...", flush=True)
-                    account_pool.report(acc_id, status_code=401)
+                    print(f"[_fetch_articles_page] 微信读书 401 Token 过期，触发单飞静默续期 (第 {att+1} 次)...", flush=True)
+                    account_pool.report(acc_id, status_code=401, expected_access_token=tok)
                     time.sleep(0.5)
                     continue
+
+                # HTTP 200 但 JSON 业务层返回 -2014 频控
+                if r.status_code == 200:
+                    try:
+                        j_ok = r.json()
+                        if isinstance(j_ok, dict) and j_ok.get("errcode") == -2014:
+                            cooldown_left = mark_rate_limited(req_url)
+                            record_failure(req_url, r.status_code, r.headers, r.text, "-2014")
+                            account_pool.report(acc_id, status_code=200, ret=-2014, error_msg=f"触发频控 (-2014)，冷却 {cooldown_left}s")
+                            return r, h, acc_id
+                    except Exception:
+                        pass
 
                 # 429 或 499: 精准匹配官方错误码 (对齐 OverFreqInterceptor 与 WRRetryHandler 策略)
                 if r.status_code in (429, 499):
@@ -325,31 +346,21 @@ def _fetch_articles_page(fakeid: str, begin: int, count: int, keyword: str = "",
                     err_c = err_json.get("errcode")
                     err_m = str(err_json.get("errmsg") or "")
 
-                    # 1. 微信读书频控 -2014 (OverFreqInterceptor): 短时间瞬时并发过高，自动退避 2.5 秒后降频重试
-                    if err_c == -2014 or "-2014" in r.text:
-                        print(f"[_fetch_articles_page] 触发微信读书网关频控 (-2014)，自动退避 2.5 秒后降频重试...", flush=True)
-                        time.sleep(2.5)
-                        try:
-                            r_retry = s.get(req_url, headers=h, timeout=10)
-                            retry_marker = detect_waterwall(r_retry.status_code, r_retry.text)
-                            if retry_marker:
-                                record_failure(req_url, r_retry.status_code, r_retry.headers, r_retry.text, retry_marker)
-                                waterwall_hit(req_url, r_retry.status_code, retry_marker)
-                                return r_retry, h, acc_id
-                            if r_retry.status_code == 200 and not r_retry.json().get("errcode"):
-                                return r_retry, h, acc_id
-                        except Exception as ex_retry:
-                            logger.debug("频控退避重试网络异常: %s", ex_retry)
-
-                        # 普通限流只冷却当前账号，不触发全局验证码状态。
-                        record_failure(req_url, r.status_code, r.headers, r.text, "")
-                        account_pool.report(acc_id, status_code=499, ret=-2014, error_msg="请求限流 (-2014)，临时冷却 30 秒后重试")
+                    # 1. 微信读书频控 -2014 (OverFreqInterceptor): 严格对齐官方 WRRetryHandler，
+                    #    不盲目原地强行重放（避免雪上加霜），也不误弹 -2041 防水墙滑块！
+                    if err_c == -2014 or "-2014" in r.text or r.status_code == 429:
+                        cooldown_left = mark_rate_limited(req_url)
+                        print(f"[_fetch_articles_page] 账号 [{acc_id}] 触发网关频控 (-2014)，进入 {cooldown_left}s 冷却保护并切换账号...", flush=True)
+                        record_failure(req_url, r.status_code, r.headers, r.text, "-2014")
+                        account_pool.report(acc_id, status_code=r.status_code, ret=-2014, error_msg=f"触发高频风控 (-2014)，冷却 {cooldown_left}s")
+                        return r, h, acc_id
 
                     # 2. 网关超时 -2012 (对齐 WRRetryHandler.canRetryTimeOut / whetherNeedToRetry 策略)
                     elif err_c == -2012 or "-2012" in r.text:
                         print(f"[_fetch_articles_page] 上游网关超时 (-2012)，遵循官方策略等待 0.5 秒自动重试...", flush=True)
                         time.sleep(0.5)
                         try:
+                            pace_weread_request(req_url)
                             r_retry = s.get(req_url, headers=h, timeout=10)
                             retry_marker = detect_waterwall(r_retry.status_code, r_retry.text)
                             if retry_marker:
@@ -364,9 +375,9 @@ def _fetch_articles_page(fakeid: str, begin: int, count: int, keyword: str = "",
                     # 3. 账号人机验证 / 终端同步态 -2041 (对齐 WRRetryHandler.canRetryAfterVerify 策略)
                     elif err_c == -2041 or "2041" in r.text:
                         print(f"[_fetch_articles_page] 账号 [{acc_id}] 触发终端会话在线态核验 (-2041)，调用 activate_terminal_session 模拟真机同步...", flush=True)
-                        from backend.weread_signer import activate_terminal_session
                         if activate_terminal_session(h, session=s):
                             try:
+                                pace_weread_request(req_url)
                                 r_retry = s.get(req_url, headers=h, timeout=10)
                                 retry_marker = detect_waterwall(r_retry.status_code, r_retry.text)
                                 if retry_marker:
@@ -428,32 +439,28 @@ def _fetch_articles_page(fakeid: str, begin: int, count: int, keyword: str = "",
     cached_chap = get_cached_chapters(book_id, begin, 0)
     if cached_chap and isinstance(cached_chap, dict):
         raw_items = cached_chap.get("data") or cached_chap.get("chapters") or cached_chap.get("list") or []
-        has_more = bool(cached_chap.get("hasMore", len(raw_items) >= count))
+        # 微信读书 mp/chapters 常省略 hasMore；不能把“不足 20 篇”当成结束。
+        has_more = bool(cached_chap.get("hasMore", len(raw_items) > 0))
     else:
-        try:
-            # 遵循 APK MpRemoteService: 首页拉取走 syncChapters (带 pf=android, synckey=0)，翻页走 loadMoreChapters (带 offset，不带 synckey/pf)
-            if begin == 0:
-                url_chap = f"https://i.weread.qq.com/mp/chapters?bookId={book_id}&count={count}&pf=android&synckey=0"
-            else:
-                url_chap = f"https://i.weread.qq.com/mp/chapters?bookId={book_id}&count={count}&offset={begin}"
-            resp_chap, h_chap, acc_chap = _do_get(url_chap)
-            if resp_chap:
-                if resp_chap.status_code == 200:
-                    active_headers = h_chap or active_headers
-                    active_acc_id = acc_chap or active_acc_id
-                    data = resp_chap.json()
-                    # 写入二级缓存 (首页 TTL 60秒，翻页 TTL 300秒)
-                    ttl = 60 if begin == 0 else 300
-                    set_cached_chapters(book_id, begin, 0, data, ttl=ttl)
-                    raw_items = data.get("data") or data.get("chapters") or data.get("list") or []
-                    has_more = bool(data.get("hasMore", len(raw_items) >= count))
-                elif resp_chap.status_code in (429, 499):
-                    print(f"[_fetch_articles_page] mp/chapters 返回 HTTP {resp_chap.status_code}，启用多级聚合引擎安全平滑降级...", flush=True)
-        except Exception as e:
-            logger.debug("[_fetch_articles_page] mp/chapters 异常: %s", e)
+        # 遵循 APK MpRemoteService: 首页拉取走 syncChapters (带 pf=android, synckey=0)，翻页走 loadMoreChapters (带 offset，不带 synckey/pf)
+        if begin == 0:
+            url_chap = f"https://i.weread.qq.com/mp/chapters?bookId={book_id}&count={count}&pf=android&synckey=0"
+        else:
+            url_chap = f"https://i.weread.qq.com/mp/chapters?bookId={book_id}&count={count}&offset={begin}"
+        resp_chap, h_chap, acc_chap = _do_get(url_chap)
+        active_headers = h_chap or active_headers
+        active_acc_id = acc_chap or active_acc_id
+        data = resp_chap.json()
+        # 写入二级缓存 (首页 TTL 60秒，翻页 TTL 300秒)
+        ttl = 60 if begin == 0 else 300
+        set_cached_chapters(book_id, begin, 0, data, ttl=ttl)
+        raw_items = data.get("data") or data.get("chapters") or data.get("list") or []
+        # 微信读书 mp/chapters 常省略 hasMore；不能把“不足 20 篇”当成结束。
+        # 只有显式 hasMore=false 或后续空页才真正停止翻页。
+        has_more = bool(data.get("hasMore", len(raw_items) > 0))
 
     # ── 2. 备用通道：若推文仍为空，尝试从 article/list 补齐 (注意: MP_ 公众号在官方 APK 中无 article/list 接口，跳过以避免 499 频控) ──
-    if len(raw_items) == 0:
+    if len(raw_items) == 0 and not book_id.startswith("MP_"):
         try:
             u_alist = f"https://i.weread.qq.com/article/list?bookId={book_id}&synckey=0"
             resp_alist, h_alist, acc_alist = _do_get(u_alist)
@@ -591,36 +598,513 @@ def _fetch_articles_page(fakeid: str, begin: int, count: int, keyword: str = "",
     return articles, total_count, can_continue
 
 
+_WEREAD_LIST_PAGE_SIZE = 20
+_MAX_LIST_COUNT = 500
+_ARTICLE_CACHE_REFRESH_BATCH = 20
+_ARTICLE_CACHE_REFRESH_MAX_SCAN = 500
+
+
+def _fetch_articles_accumulated(
+    fakeid: str,
+    begin: int,
+    count: int,
+    keyword: str = "",
+    account_name: str = "",
+    from_article_id: str = "",
+):
+    """
+    内部仍按 20 篇/页调用微信读书，聚合到调用方要求的 count 篇后返回。
+    对外 begin/count 是逻辑下标；对内 cursor 始终按上游未过滤返回条数推进，
+    避免 keyword 本地过滤导致游标错位或遇到空匹配页提前终止。
+    """
+    count = max(1, min(int(count or 100), _MAX_LIST_COUNT))
+    page_size = _WEREAD_LIST_PAGE_SIZE
+    keyword_norm = (keyword or "").strip().lower()
+    scan_cap = max(_MAX_LIST_COUNT, count)
+
+    articles = []
+    seen = set()
+    cursor = begin
+    has_more = True
+    pages_fetched = 0
+    upstream_scanned = 0
+
+    while len(articles) < count and has_more and upstream_scanned < scan_cap:
+        # 传空 keyword 取完整上游页，保证 len(page) 与上游 offset 一一对应
+        page, _, can_continue = _fetch_articles_page(
+            fakeid,
+            cursor,
+            page_size,
+            "",
+            account_name=account_name,
+            from_article_id=from_article_id if pages_fetched == 0 else "",
+        )
+        pages_fetched += 1
+
+        if not page:
+            has_more = False
+            break
+
+        # 必须用上游实际返回条数推进 cursor，而不是过滤/去重后的条数
+        cursor += len(page)
+        upstream_scanned += len(page)
+
+        for item in page:
+            key = item.get("id") or item.get("link") or item.get("title")
+            if key and key in seen:
+                continue
+            if key:
+                seen.add(key)
+            if keyword_norm and keyword_norm not in (item.get("title") or "").lower():
+                continue
+            articles.append(item)
+            if len(articles) >= count:
+                break
+
+        has_more = bool(can_continue)
+
+        if has_more and len(articles) < count and upstream_scanned < scan_cap:
+            time.sleep(0.3)
+
+    can_msg_continue = 1 if has_more else 0
+    # 保持旧格式：total 仍是估算值，避免前端改动过大
+    total = begin + len(articles) + (count if can_msg_continue else 0)
+
+    return articles[:count], total, can_msg_continue, pages_fetched
+
+
+def _runtime_interrupted():
+    """实时检查当前是否处于频控冷却或腾讯防水墙拦截状态。"""
+    from backend.waterwall import is_waterwall_active
+    from backend.weread_signer import get_rate_limit_status
+
+    throttled_now, cooldown_left = get_rate_limit_status()
+    waterwall_active = is_waterwall_active()
+    return (throttled_now or waterwall_active), throttled_now, cooldown_left, waterwall_active
+
+
+def _filter_articles_by_keyword(articles, keyword: str):
+    """按标题关键字在本地过滤已缓存文章。"""
+    kw = (keyword or "").strip().lower()
+    if not kw:
+        return list(articles or [])
+    return [
+        item for item in (articles or [])
+        if isinstance(item, dict) and kw in (item.get("title") or "").lower()
+    ]
+
+
+def _cache_article_key(item):
+    """文章去重键，与上游聚合逻辑保持一致。"""
+    if not isinstance(item, dict):
+        return None
+    return item.get("id") or item.get("link") or item.get("title")
+
+
+def _cache_slice(cache, begin, count):
+    """从完整缓存中切出调用方请求的页，并判断前端是否还能继续翻页。"""
+    all_articles = (cache or {}).get("articles") or []
+    buffer_begin = int((cache or {}).get("buffer_begin") or 0)
+    available_end = buffer_begin + len(all_articles)
+
+    if begin >= available_end or begin + count <= buffer_begin:
+        page = []
+    else:
+        local_start = max(0, begin - buffer_begin)
+        local_end = min(len(all_articles), begin + count - buffer_begin)
+        page = all_articles[local_start:local_end]
+
+    cache_can_continue = bool((cache or {}).get("buffer_can_continue"))
+    has_more_cached = available_end > begin + len(page)
+    can_msg_continue = 1 if (has_more_cached or cache_can_continue) else 0
+
+    total = int((cache or {}).get("total") or 0)
+    if total <= available_end:
+        total = available_end + (100 if cache_can_continue else 0)
+    return page, total, can_msg_continue
+
+
+def _cache_info(cache, *, hit, source, stale=False):
+    """生成响应中的缓存状态对象。"""
+    all_articles = (cache or {}).get("articles") or []
+    return {
+        "hit": bool(hit),
+        "source": source or (cache or {}).get("source") or "db_cache",
+        "updated_at": (cache or {}).get("updated_at") or "",
+        "cached_count": len(all_articles),
+        "can_continue": bool((cache or {}).get("buffer_can_continue")),
+        "stale": bool(stale),
+    }
+
+
+def _article_response(cache, page, begin, total, can_continue, *, hit, source, stale=False):
+    """统一构造文章列表响应，避免多处重复。"""
+    return {
+        "articles": page,
+        "total": total,
+        "can_msg_continue": can_continue,
+        "begin": begin,
+        "count": len(page),
+        "next_begin": begin + len(page),
+        "cache": _cache_info(cache, hit=hit, source=source, stale=stale),
+    }
+
+
+def _build_initial_article_cache(
+    fakeid,
+    keyword,
+    account_name,
+    target_count: int = 100,
+    from_article_id: str = "",
+):
+    """缓存未命中时按需拉取首批文章（最多 _MAX_LIST_COUNT），避免大号首次点开整表拉穿触发风控。"""
+    fetch_count = max(100, min(int(target_count or 100), _MAX_LIST_COUNT))
+    batch, _, batch_can_continue, pages_fetched = _fetch_articles_accumulated(
+        fakeid,
+        0,
+        fetch_count,
+        keyword,
+        account_name=account_name,
+        from_article_id=from_article_id,
+    )
+    interrupted, _, _, _ = _runtime_interrupted()
+    deduped = []
+    seen = set()
+    for item in batch or []:
+        key = _cache_article_key(item)
+        if key and key in seen:
+            continue
+        if key:
+            seen.add(key)
+        deduped.append(item)
+
+    # 限流/防水墙中断时绝不能把残缺列表标记为已拉完
+    effective_can_continue = bool(batch_can_continue) or interrupted
+    cache = {
+        "articles": deduped,
+        "total": len(deduped) + (100 if effective_can_continue else 0),
+        "buffer_begin": 0,
+        "buffer_can_continue": effective_can_continue,
+        "source": "upstream",
+        "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    return cache, pages_fetched, interrupted
+
+
+def _rebuild_article_cache(fakeid, keyword, account_name, from_article_id=""):
+    """兼容旧调用入口：按需建立首批缓存（单批上限 100 篇）。"""
+    cache, pages_fetched, _ = _build_initial_article_cache(
+        fakeid, keyword, account_name, target_count=100, from_article_id=from_article_id
+    )
+    return cache, pages_fetched
+
+
+def _extend_article_cache(fakeid, keyword, cache, account_name):
+    """缓存不足且上游仍有更多时，续拉一批并写回数据库。"""
+    all_articles = list((cache or {}).get("articles") or [])
+    buffer_begin = int((cache or {}).get("buffer_begin") or 0)
+    fetch_begin = buffer_begin + len(all_articles)
+
+    batch, _, can_continue, _ = _fetch_articles_accumulated(
+        fakeid,
+        fetch_begin,
+        100,
+        keyword,
+        account_name=account_name,
+    )
+    interrupted, _, _, _ = _runtime_interrupted()
+    if not batch:
+        if interrupted:
+            # 限流/验证中断时保留 buffer_can_continue，避免把已有缓存永久截断
+            return dict(cache or {})
+        updated = dict(cache or {})
+        updated["buffer_can_continue"] = False
+        save_article_list_cache(
+            fakeid,
+            keyword,
+            articles=all_articles,
+            account_name=account_name or (cache or {}).get("account_name", ""),
+            total=buffer_begin + len(all_articles),
+            buffer_begin=buffer_begin,
+            buffer_can_continue=False,
+            source=(cache or {}).get("source") or "db_cache",
+        )
+        return updated
+
+    seen = {_cache_article_key(item) for item in all_articles}
+    for item in batch:
+        key = _cache_article_key(item)
+        if key in seen:
+            continue
+        seen.add(key)
+        all_articles.append(item)
+
+    effective_can_continue = bool(can_continue) or interrupted
+    updated = dict(cache or {})
+    updated.update({
+        "articles": all_articles,
+        "total": buffer_begin + len(all_articles) + (100 if effective_can_continue else 0),
+        "buffer_can_continue": effective_can_continue,
+        "source": "upstream",
+        "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    })
+    save_article_list_cache(
+        fakeid,
+        keyword,
+        articles=all_articles,
+        account_name=updated.get("account_name", ""),
+        total=int(updated["total"]),
+        buffer_begin=buffer_begin,
+        buffer_can_continue=effective_can_continue,
+        source="upstream",
+    )
+    return updated
+
+
+def _refresh_article_cache(fakeid, keyword, cache, account_name, from_article_id=""):
+    """
+    增量刷新缓存头部：每批 20 篇从最新往前拉，遇到数据库已有文章即停止，
+    将新文章合并到现有缓存前面并去重；更老的文章不再重拉。
+    """
+    db_articles = list((cache or {}).get("articles") or [])
+    known_keys = set()
+    for item in db_articles:
+        key = _cache_article_key(item)
+        if key:
+            known_keys.add(key)
+
+    new_items = []
+    seen_new = set()
+    cursor = 0
+    scanned = 0
+    pages_fetched = 0
+    found_existing = False
+    upstream_can_continue = True
+
+    while upstream_can_continue and scanned < _ARTICLE_CACHE_REFRESH_MAX_SCAN:
+        batch, _, upstream_can_continue, pages = _fetch_articles_accumulated(
+            fakeid,
+            cursor,
+            _ARTICLE_CACHE_REFRESH_BATCH,
+            keyword,
+            account_name=account_name,
+            from_article_id=from_article_id if pages_fetched == 0 else "",
+        )
+        pages_fetched += 1
+        if not batch:
+            break
+
+        for item in batch:
+            key = _cache_article_key(item)
+            if key and key in known_keys:
+                found_existing = True
+                if key not in seen_new:
+                    seen_new.add(key)
+                    new_items.append(item)
+                break
+            if key:
+                if key in seen_new:
+                    continue
+                seen_new.add(key)
+            new_items.append(item)
+
+        scanned += len(batch)
+        cursor += len(batch)
+        if found_existing:
+            break
+
+    merged = []
+    seen = set()
+    for item in new_items + db_articles:
+        key = _cache_article_key(item)
+        if key:
+            if key in seen:
+                continue
+            seen.add(key)
+        merged.append(item)
+
+    interrupted, _, _, _ = _runtime_interrupted()
+    previous_can_continue = bool((cache or {}).get("buffer_can_continue"))
+    if found_existing:
+        final_can_continue = previous_can_continue
+    elif interrupted:
+        final_can_continue = previous_can_continue or bool(db_articles)
+    else:
+        final_can_continue = bool(upstream_can_continue and scanned >= _ARTICLE_CACHE_REFRESH_MAX_SCAN)
+
+    updated = {
+        "articles": merged,
+        "total": len(merged) + (100 if final_can_continue else 0),
+        "buffer_begin": 0,
+        "buffer_can_continue": final_can_continue,
+        "source": "upstream",
+        "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+    }
+    save_article_list_cache(
+        fakeid,
+        keyword,
+        articles=merged,
+        account_name=account_name or (cache or {}).get("account_name", ""),
+        total=int(updated["total"]),
+        buffer_begin=0,
+        buffer_can_continue=final_can_continue,
+        source="upstream",
+    )
+    return updated, pages_fetched, len(new_items), found_existing
+
+
 @articles_bp.route("/list/<fakeid>", methods=["GET"])
 def get_articles(fakeid):
-    """获取指定公众号的文章列表"""
+    """获取指定公众号的文章列表（数据库缓存优先）"""
     begin = request.args.get("begin", 0, type=int)
-    count = request.args.get("count", 10, type=int)
+    count = request.args.get("count", 100, type=int)
     keyword = request.args.get("keyword", "").strip()
+    account_name = request.args.get("name", "").strip() or keyword
     from_article_id = request.args.get("from_article_id", "").strip()
+    refresh = str(request.args.get("refresh", "")).lower() in ("1", "true", "yes")
 
     t_start = time.time()
-    print(f"[Articles API] Start fetching articles for fakeid={fakeid} begin={begin} count={count} from_article_id={from_article_id}", flush=True)
+    print(
+        f"[Articles API] Start fakeid={fakeid} begin={begin} count={count} keyword={keyword!r} refresh={refresh}",
+        flush=True,
+    )
 
     try:
-        articles, total_count, can_continue = _fetch_articles_page(
-            fakeid, begin, count, keyword, account_name=keyword, from_article_id=from_article_id
+        from backend.waterwall import waterwall_snapshot
+
+        def _with_runtime_status(data):
+            _, throttled_now, cooldown_left, waterwall_active = _runtime_interrupted()
+            if throttled_now and not data.get("articles"):
+                data.update({
+                    "throttled": True,
+                    "errcode": -2014,
+                    "cooldown_left": cooldown_left,
+                    "error": f"触发微信读书频控 (-2014)，请 {cooldown_left} 秒后重试",
+                })
+            if waterwall_active:
+                data["need_verify"] = True
+                data["waterwall"] = waterwall_snapshot()
+            return data
+
+        cache = get_article_list_cache(fakeid, keyword)
+
+        # 若带 keyword 搜索但当前还没有该关键词缓存，先尝试直接过滤已完整的全量缓存（零上游请求）
+        if keyword and not refresh and not cache:
+            full_cache = get_article_list_cache(fakeid, "")
+            if full_cache and not full_cache.get("buffer_can_continue"):
+                filtered = _filter_articles_by_keyword(full_cache.get("articles"), keyword)
+                local_cache = {
+                    "articles": filtered,
+                    "total": len(filtered),
+                    "buffer_begin": 0,
+                    "buffer_can_continue": False,
+                    "source": full_cache.get("source") or "db_cache",
+                    "updated_at": full_cache.get("updated_at") or "",
+                }
+                page, total_count, can_continue = _cache_slice(local_cache, begin, count)
+                res_data = _article_response(
+                    local_cache, page, begin, total_count, can_continue,
+                    hit=True, source=local_cache["source"],
+                )
+                return jsonify(_with_runtime_status(res_data))
+
+        if refresh:
+            refreshed_count = 0
+            stopped_at_existing = False
+            saved_by_refresh = False
+            interrupted = False
+            if cache and cache.get("articles"):
+                cache, pages_fetched, refreshed_count, stopped_at_existing = _refresh_article_cache(
+                    fakeid, keyword, cache, account_name, from_article_id=from_article_id
+                )
+                saved_by_refresh = True
+            else:
+                cache, pages_fetched, interrupted = _build_initial_article_cache(
+                    fakeid, keyword, account_name, target_count=begin + count, from_article_id=from_article_id
+                )
+
+            # 关键词缓存仅在未截断且无分页错位风险时落库；被限流且零结果时不写空缓存
+            should_save = (
+                not saved_by_refresh
+                and not (interrupted and not cache.get("articles"))
+                and (not keyword or not cache.get("buffer_can_continue"))
+            )
+            if should_save:
+                save_article_list_cache(
+                    fakeid,
+                    keyword,
+                    articles=cache["articles"],
+                    account_name=account_name,
+                    total=int(cache["total"]),
+                    buffer_begin=int(cache["buffer_begin"]),
+                    buffer_can_continue=bool(cache["buffer_can_continue"]),
+                    source="upstream",
+                )
+
+            page, total_count, can_continue = _cache_slice(cache, begin, count)
+            res_data = _article_response(
+                cache, page, begin, total_count, can_continue, hit=False, source="upstream"
+            )
+            res_data["cache"]["refreshed_count"] = refreshed_count
+            res_data["cache"]["stopped_at_existing"] = stopped_at_existing
+            print(
+                f"[Articles API] Refreshed cache head with {pages_fetched} batches in {time.time() - t_start:.2f}s, "
+                f"new={refreshed_count}, stopped_at_existing={stopped_at_existing}, "
+                f"cached={len(cache.get('articles') or [])}, returned={len(page)}",
+                flush=True,
+            )
+            return jsonify(_with_runtime_status(res_data))
+
+        if cache:
+            cached_end = int(cache.get("buffer_begin") or 0) + len(cache.get("articles") or [])
+            if not keyword and begin + count > cached_end and cache.get("buffer_can_continue"):
+                try:
+                    cache = _extend_article_cache(fakeid, keyword, cache, account_name)
+                except Exception as ext_e:
+                    logger.warning("[ArticleCache] 续拉缓存失败，返回现有缓存: %s", ext_e)
+
+            page, total_count, can_continue = _cache_slice(cache, begin, count)
+            res_data = _article_response(
+                cache, page, begin, total_count, can_continue,
+                hit=True, source=cache.get("source") or "db_cache",
+            )
+            print(
+                f"[Articles API] Cache hit fakeid={fakeid} begin={begin} got={len(page)} "
+                f"cached={len(cache.get('articles') or [])} in {time.time() - t_start:.2f}s",
+                flush=True,
+            )
+            return jsonify(_with_runtime_status(res_data))
+
+        # 未命中缓存且未要求刷新：按需拉取首批，避免大号首次点击整表重建
+        cache, pages_fetched, interrupted = _build_initial_article_cache(
+            fakeid, keyword, account_name, target_count=begin + count, from_article_id=from_article_id
         )
-        print(f"[Articles API] Fetch finished in {time.time() - t_start:.2f}s, got {len(articles)} articles", flush=True)
+        should_save = (
+            not (interrupted and not cache.get("articles"))
+            and (not keyword or not cache.get("buffer_can_continue"))
+        )
+        if should_save:
+            save_article_list_cache(
+                fakeid,
+                keyword,
+                articles=cache["articles"],
+                account_name=account_name,
+                total=int(cache["total"]),
+                buffer_begin=int(cache["buffer_begin"]),
+                buffer_can_continue=bool(cache["buffer_can_continue"]),
+                source="upstream",
+            )
 
-        from backend.waterwall import is_waterwall_active, waterwall_snapshot
-        res_data = {
-            "articles": articles,
-            "total": total_count,
-            "can_msg_continue": can_continue,
-            "begin": begin,
-            "count": len(articles),
-        }
-        if is_waterwall_active():
-            res_data["need_verify"] = True
-            res_data["waterwall"] = waterwall_snapshot()
-
-        return jsonify(res_data)
+        page, total_count, can_continue = _cache_slice(cache, begin, count)
+        res_data = _article_response(
+            cache, page, begin, total_count, can_continue, hit=False, source="upstream"
+        )
+        print(
+            f"[Articles API] Built initial cache with {pages_fetched} upstream pages in {time.time() - t_start:.2f}s, "
+            f"cached={len(cache.get('articles') or [])}, returned={len(page)}",
+            flush=True,
+        )
+        return jsonify(_with_runtime_status(res_data))
 
     except PermissionError as e:
         print(f"[Articles API] PermissionError in {time.time() - t_start:.2f}s: {e}", flush=True)
@@ -629,12 +1113,33 @@ def get_articles(fakeid):
         import traceback
         traceback.print_exc()
         print(f"[Articles API] Exception in {time.time() - t_start:.2f}s: {e}", flush=True)
+
+        old_cache = None
+        try:
+            old_cache = get_article_list_cache(fakeid, keyword)
+        except Exception:
+            pass
+        if old_cache:
+            page, total_count, can_continue = _cache_slice(old_cache, begin, count)
+            res_data = _article_response(
+                old_cache, page, begin, total_count, can_continue,
+                hit=True, source="stale_cache", stale=True,
+            )
+            try:
+                from backend.waterwall import is_waterwall_active, waterwall_snapshot
+                if is_waterwall_active():
+                    res_data["need_verify"] = True
+                    res_data["waterwall"] = waterwall_snapshot()
+            except Exception:
+                pass
+            return jsonify(res_data)
+
         from backend.waterwall import is_waterwall_active, waterwall_snapshot
         err_res = {"error": f"网络请求失败: {str(e)}", "articles": [], "total": 0, "count": 0}
         if is_waterwall_active():
             err_res["need_verify"] = True
             err_res["waterwall"] = waterwall_snapshot()
-        return jsonify(err_res), 200
+        return jsonify(err_res), 502
 
 
 @articles_bp.route("/list-via-appmsg/<fakeid>", methods=["GET"])
@@ -1079,7 +1584,7 @@ def _sync_history_from_disk(history: list) -> bool:
                             except Exception:
                                 pass
 
-                        has_md = meta.get("has_markdown") if "has_markdown" in meta else (any(art_dir.glob("*.md")))
+                        has_md = bool(meta.get("has_markdown") or meta.get("has_raw_markdown")) if "has_markdown" in meta else (any(art_dir.glob("*.md")))
                         has_pdf = meta.get("has_pdf") if "has_pdf" in meta else (any(art_dir.glob("*.pdf")))
                         new_item = {
                             "title": meta.get("title") or art_dir.name,
@@ -1347,7 +1852,7 @@ def _do_batch_download(task_id: str, articles: list, account_name: str):
                 "cover_url": result.get("cover_url", ""),
                 "digest": result.get("digest", ""),
                 "publish_time": result.get("publish_time", int(time.time())),
-                "has_markdown": result.get("has_markdown", False),
+                "has_markdown": bool(result.get("has_markdown") or result.get("has_raw_markdown")),
                 "has_pdf": result.get("has_pdf", False),
             }
             history.append(hist_entry)
@@ -1459,7 +1964,7 @@ def _download_article_into_task(task_id: str, article: dict, account_name: str, 
         "cover_url": result.get("cover_url", ""),
         "digest": result.get("digest", ""),
         "publish_time": result.get("publish_time", int(time.time())),
-        "has_markdown": result.get("has_markdown", False),
+        "has_markdown": bool(result.get("has_markdown") or result.get("has_raw_markdown")),
         "has_pdf": result.get("has_pdf", False),
         "review_id": review_id,
     }
@@ -1501,7 +2006,7 @@ def _do_range_download(
                     return
                 task["current"] = f"正在获取第 {begin // page_size + 1} 页"
 
-            res = _fetch_articles_page(fakeid, begin, page_size, keyword, account_name=account_name)
+            res = _fetch_articles_page(fakeid, begin, page_size, "", account_name=account_name)
             articles, total_count = res[0], res[1]
             if not articles:
                 stop = True
@@ -1512,17 +2017,20 @@ def _do_range_download(
             with _download_lock:
                 _download_tasks[task_id]["scanned"] += len(articles)
 
-            out_of_range_count = 0
+            reached_start = False
             for article in articles:
                 article_time = article.get("update_time") or 0
                 if article_time > 0:
                     if end_time and article_time > end_time:
                         continue
                     if start_time and article_time < start_time:
-                        out_of_range_count += 1
+                        reached_start = True
                         continue
                 elif start_time or end_time:
                     # 避免在指定具体时间范围时误下载时间未知的旧置顶/封面推文
+                    continue
+
+                if keyword and keyword.lower() not in article.get("title", "").lower():
                     continue
 
                 link = normalize_wechat_short_url(article.get("link", ""))
@@ -1576,19 +2084,21 @@ def _do_range_download(
                 downloaded_index += 1
                 sleep_throttled(max(1.0, delay) + random.uniform(0.3, 0.8), min_delay=1.2)
 
-            # 当前页所有具备有效时间戳的文章都早于 start_time，停止后续扫描
-            valid_time_count = sum(1 for a in articles if (a.get("update_time") or 0) > 0)
-            if start_time > 0 and valid_time_count > 0 and out_of_range_count >= valid_time_count:
+            # 扫完边界页，保留同页内乱序的范围内文章，不再请求更早的页。
+            if reached_start:
                 stop = True
                 with _download_lock:
                     _download_tasks[task_id]["stop_reason"] = "已到达所选时间范围之前的文章"
                 break
 
             begin += page_size
-            if total_count and begin >= total_count:
+            if not res[2] or (total_count and begin >= total_count):
                 with _download_lock:
                     _download_tasks[task_id]["stop_reason"] = "已扫描全部文章"
                 break
+
+            # 即使整页都已下载、超出结束日期或不匹配关键词，也必须限制翻页频率。
+            sleep_throttled(max(1.0, delay) + random.uniform(0.3, 0.8), min_delay=1.2)
 
         save_json(DOWNLOAD_HISTORY_FILE, history)
         with _download_lock:
@@ -1840,7 +2350,8 @@ def open_file():
                 else:
                     return jsonify({"error": "未找到 PDF 文件"}), 404
             elif target_type in ("md", "markdown"):
-                mds = list(path.glob("*.md"))
+                # 两种 Markdown 共存时，原有打开按钮仍优先阅读版；只导出原始版也可打开。
+                mds = sorted(path.glob("*.md"), key=lambda p: (p.name.endswith("_raw.md"), p.name))
                 if mds:
                     resolved_target = mds[0]
                 else:

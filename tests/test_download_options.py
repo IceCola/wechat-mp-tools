@@ -2,6 +2,7 @@
 import ast
 import base64
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -44,12 +45,16 @@ class DownloadOptionsTests(unittest.TestCase):
                 self.resource_mock = mock
             if target.endswith('fetch_wechat_article_html'):
                 self.fetch_mock = mock
+        # 1x1 test fixture PNG should bypass quality filtering (covered separately in test_download_images.py).
+        env = patch.dict(os.environ, {'WX_DOWNLOAD_IMAGE_FILTER': '0'})
+        env.start()
+        self.addCleanup(env.stop)
         # Any accidental request outside mocked fetch boundaries must fail.
         network = patch('requests.sessions.Session.request', side_effect=AssertionError('Unexpected network'))
         network.start()
         self.addCleanup(network.stop)
 
-    def resource(self, url, path):
+    def resource(self, url, path, **kwargs):
         path.parent.mkdir(parents=True, exist_ok=True)
         path = path.with_suffix('.png')
         path.write_bytes(PNG)
