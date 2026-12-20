@@ -94,7 +94,7 @@ class RangeTests(unittest.TestCase):
         fallback = Mock(status_code=200, text='{}')
         fallback.json.return_value = {'reviews': [
             {'title': str(i), 'reviewId': str(i), 'createTime': 200 - i,
-             'mpInfo': {'doc_url': 'https://mp.weixin.qq.com/s/test'}} for i in range(30)]}
+             'mpInfo': {'doc_url': f'https://mp.weixin.qq.com/s/test_{i}'}} for i in range(30)]}
         session.get.side_effect = [page, fallback]
         with patch.object(articles, 'biz_to_book_id', return_value='book'), \
              patch.object(articles, 'get_weread_session', return_value=session), \
